@@ -32,3 +32,4 @@ pub mod street;
 pub mod trace;
 pub mod trees;
 pub mod water;
+pub mod wild;

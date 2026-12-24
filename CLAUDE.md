@@ -41,6 +41,7 @@ Zones de référence :
 |---|---|
 | `src/build.rs` | assemble tout : relief, emprises, sol, bâtiments, arbres → `Scene` |
 | `src/ground.rs`, `relief.rs`, `water.rs`, `street.rs` | sol, terrasses et murs, eau, rues et bordures |
+| `src/wild.rs` | roche, neige, plages : ce qui les distingue, matière des falaises et du sable |
 | `src/bridge.rs` | ponts : tablier, piles, arches, treillis, câbles, garde-corps, d’après le nuage de points |
 | `src/cloud.rs` | nuage de points LiDAR HD, lu par morceaux (COPC), le long des ponts seulement |
 | `src/house.rs` | murs, fenêtres, toits ; `copy` (façade photographiée), `imitate` (voisin) |
@@ -87,6 +88,7 @@ Zones de référence :
 - D'où `photo::choose` : les photos se choisissent mur par mur avant le téléchargement. Ne pas tout redemander.
 - Sous un pont, le LiDAR voit aussi les camions (jusqu'à 4,5 m), les bateaux et les arbres : voir `TRUCK` et le test `piles_relevees_seulement`.
 - Ponts en maçonnerie : les piles se lisent aux avant-becs (en plan), les arches s'ajustent sur les points de rive, et les demi-lunes du parapet trahissent des piles cachées. Un bateau arrêté sous l'arche ressemble à une pile. Après une retouche, revoir les ponts de l'île de la Cité, Chaumont, Garabit, Pont de Pierre et Aquitaine.
+- Nature : CoSIA range roche, sable et éboulis ensemble (« sol nu »), lit une falaise à l'ombre comme de l'eau et un tablier de pont comme du sol dur. C'est le relief qui tranche (`wild::sort`). Après une retouche, revoir Étretat, Ploumanac'h, l'aiguille du Midi, la dune du Pilat, Millau et des plages de ville (Biarritz, Saint-Malo, Nice) ; Montmartre ne doit pas changer.
 - Le modèle de terrain de l'IGN prend parfois un arc métallique pour du sol (Garabit).
 - Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
 - Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.

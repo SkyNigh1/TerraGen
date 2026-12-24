@@ -14,6 +14,7 @@ use crate::plants::Land;
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
 use crate::trees::{self, Decor};
+use crate::wild::Face;
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
@@ -41,6 +42,8 @@ pub struct Column {
     pub low: i32,
     /// Mur de soutènement, à maçonner.
     pub retaining: bool,
+    /// Flanc de roche ou de glace.
+    pub face: Option<Face>,
     pub rail: bool,
     /// Dalle posée sur le sol, indice dans `Scene::surfaces`.
     pub slab: Option<u16>,
@@ -76,6 +79,8 @@ pub struct Scene {
     /// Pierres des murs de soutènement, indices dans `surfaces`.
     /// Dégradé des murs, du plus sombre au plus clair.
     pub masonry: Vec<u16>,
+    /// Roche, puis glace, du clair au sombre.
+    pub cliffs: [Vec<u16>; 2],
     pub houses: Decor,
     pub trees: Decor,
     pub bridges: Decor,
@@ -476,8 +481,10 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         if let Ok(d) = &spans {
             (0..size).filter(|&i| !d.level[i].is_nan()).for_each(|i| surface[i] = Some(ground[i]));
         }
+        let open = vec![f64::NAN; size];
+        let deck = spans.as_ref().map_or(&open, |d| &d.level);
         let (geo, ground, slope, surface) = (&geo, &ground, &slope, &surface);
-        let site = Site { x0, z0, width, bounds, geo, ground, slope, surface, built: &built, coarse: &coarse };
+        let site = Site { x0, z0, width, bounds, geo, ground, slope, surface, built: &built, coarse: &coarse, deck };
         let mut paint = crate::trace::time("sol : total", || ground::paint(&site, catalog, soil, report))?;
         let spans = spans
             .map_err(|e| {
@@ -532,6 +539,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 surface: paint.cells[i],
                 low: paint.low.get(i).copied().unwrap_or(floor) + y_offset,
                 retaining: paint.wall.get(i).copied().unwrap_or(false),
+                face: paint.faces.get(i).copied().flatten(),
                 rail: paint.rail.get(i).copied().unwrap_or(false) && free,
                 slab: paint.slab.get(i).copied().flatten().filter(|_| free),
                 wall,
@@ -693,6 +701,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
         bridges,
         plants,
         masonry: paint.masonry,
+        cliffs: paint.cliffs,
         surfaces: paint.blocks.into_iter().zip(paint.colors).collect(),
         warnings: paint.warnings,
         photos,

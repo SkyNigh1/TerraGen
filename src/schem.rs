@@ -1,6 +1,7 @@
 //! Export au format Sponge v2 (`.schem`), lu par WorldEdit et FAWE.
 
 use crate::build::{Column, Scene};
+use crate::wild;
 use crate::{Result, par};
 use std::collections::HashMap;
 use std::io::Write;
@@ -255,6 +256,11 @@ impl World<'_> {
             Some(c) if c.retaining && y >= c.low && y <= c.ground => {
                 surfaces[scene.masonry[tone(y, c.low + 1, c.ground, scene.masonry.len())] as usize]
             }
+            Some(Column { face: Some(face), low, ground, .. }) if y > *low && y < *ground => {
+                let ramp = &scene.cliffs[face.ice as usize];
+                let at = [scene.x0 + (i % scene.width) as i32, y, scene.z0 + (i / scene.width) as i32];
+                surfaces[ramp[wild::shade(ramp.len(), wild::grain(at, face.light))] as usize]
+            }
             // Talus : le flanc prend le bloc du dessus.
             Some(c) if y > c.low && y < c.ground => surfaces[c.surface as usize],
             Some(c) if c.rail && y == c.ground + 1 => self.rails + self.joints[i] as u16,
@@ -368,6 +374,7 @@ mod tests {
             wall: None,
             low: 70,
             retaining: false,
+            face: None,
             rail: false,
             slab: None,
         };
@@ -384,6 +391,7 @@ mod tests {
             ignored: 0,
             surfaces: vec![("minecraft:moss_block".into(), [50., 0., 0.])],
             masonry: vec![0],
+            cliffs: Default::default(),
             houses: Decor::default(),
             trees,
             plants: Decor::default(),

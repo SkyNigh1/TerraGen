@@ -13,6 +13,8 @@ use std::collections::HashMap;
 pub struct Relief {
     /// Bloc de surface de chaque colonne.
     pub level: Vec<i32>,
+    /// Altitude exacte, avant l'arrondi.
+    pub height: Vec<f64>,
     /// Le bas ou le haut d'un mur.
     pub steep: Vec<bool>,
 }
@@ -21,7 +23,7 @@ pub struct Relief {
 const DROP: f64 = 1.2;
 
 /// Repère les murs et rend leur aplomb : chaque colonne rejoint le palier du haut ou celui du bas.
-fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64; 2]>]) -> Vec<bool> {
+fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64; 2]>], wild: &[bool]) -> Vec<bool> {
     let n = height.len();
     let raw = height.to_vec();
     let mut hinted = vec![false; n];
@@ -37,7 +39,7 @@ fn straighten(site: &Site, field: &Field, height: &mut [f64], mapped: &[Vec<[f64
         }
     }
     // Contre un bâtiment, la marche vient de la façade, pas d'un mur de terrasse.
-    let free = |i: usize| !site.built[i] && neighbours(field, i).all(|j| !site.built[j]);
+    let free = |i: usize| !wild[i] && !site.built[i] && neighbours(field, i).all(|j| !site.built[j]);
     let seed: Vec<bool> = par::map(n, &|i| free(i) && site.slope[i] > if hinted[i] { 0.9 } else { 1.6 });
     let steep: Vec<bool> = par::map(n, &|i| {
         let near = || neighbours(field, i).any(|j| seed[j] || neighbours(field, j).any(|k| seed[k]));
@@ -171,17 +173,21 @@ fn key(p: [f64; 2]) -> [i64; 2] {
 }
 
 /// `roles` et `ways` : nature du sol et voies, déjà à l'échelle des blocs. `walls` : murs connus des cartes.
+/// `rocky` : roche, qui suit `crest`. `wild` : roche, neige et sable, où personne n'a bâti de mur.
 pub fn shape(
     site: &Site,
     field: &Field,
     roles: &dyn Fn(usize) -> Role,
     ways: &[Way],
     walls: &[Vec<[f64; 2]>],
+    rocky: &[bool],
+    wild: &[bool],
+    crest: &[f64],
 ) -> Relief {
     let n = site.ground.len();
     let w = field.w;
     let mut height = site.ground.to_vec();
-    let steep = straighten(site, field, &mut height, walls);
+    let steep = straighten(site, field, &mut height, walls, wild);
     let sharp = height.clone();
     let open: Vec<[bool; 2]> = (0..n)
         .map(|i| {
@@ -236,9 +242,20 @@ pub fn shape(
     // Arrondit les raccords entre voies, sans défaire leur profil.
     relax(field, &mut height, &open, &vec![false; n], 3);
 
+    // Une roche garde ses arêtes : seul le tremblement du relevé s'efface.
+    let (mut crag, none) = (crest.to_vec(), vec![false; n]);
+    let bare: Vec<[bool; 2]> = (0..n)
+        .map(|i| {
+            let link = |j: usize| rocky[i] && rocky[j] && (crest[i] - crest[j]).abs() < 1.;
+            [(i + 1) % w != 0 && link(i + 1), i + w < n && link(i + w)]
+        })
+        .collect();
+    relax(field, &mut crag, &bare, &none, 1);
+    (0..n).filter(|&i| rocky[i] && !fixed[i]).for_each(|i| height[i] = crag[i]);
+
     let mut level: Vec<i32> = height.iter().map(|h| h.floor() as i32).collect();
     tidy(field, &mut level);
-    Relief { level, steep }
+    Relief { level, height, steep }
 }
 
 /// Supprime les îlots : une bosse ou un creux de quelques blocs n'est que du bruit.
@@ -282,7 +299,15 @@ pub struct Sides {
     pub rail: Vec<bool>,
 }
 
-pub fn sides(site: &Site, field: &Field, level: &[i32], steep: &[bool], walked: &dyn Fn(usize) -> bool) -> Sides {
+pub fn sides(
+    site: &Site,
+    field: &Field,
+    level: &[i32],
+    steep: &[bool],
+    wild: &[bool],
+    natural: &[bool],
+    walked: &dyn Fn(usize) -> bool,
+) -> Sides {
     let n = level.len();
     let low: Vec<i32> =
         par::map(n, &|i| neighbours(field, i).map(|j| level[j]).min().unwrap_or(level[i]).min(level[i]));
@@ -295,7 +320,14 @@ pub fn sides(site: &Site, field: &Field, level: &[i32], steep: &[bool], walked: 
         short.flatten().for_each(|i| mask[i] = false);
         mask
     };
-    let wall = long(par::map(n, &|i| !site.built[i] && edge(i)), 6);
+    let mut wall = long(par::map(n, &|i| !site.built[i] && !wild[i] && edge(i)), 6);
+    // Loin des maisons, personne n'a bâti si haut : c'est une falaise.
+    for cells in field.components(&wall) {
+        let drop = |i: usize| level[i] - low[i];
+        if cells.iter().any(|&i| natural[i] && drop(i) >= 5) {
+            cells.iter().filter(|&&i| natural[i]).for_each(|&i| wall[i] = false);
+        }
+    }
     let rail = (0..n)
         .map(|i| {
             wall[i]

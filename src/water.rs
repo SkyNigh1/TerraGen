@@ -6,12 +6,13 @@
 use crate::ground::{Field, Site, neighbours, noise, quantile};
 use crate::ign::{self, Bounds, Footprint};
 use crate::job::{self, Task, Token};
+/// Parallélisation des boucles indépendantes (lissage des berges…).
+use crate::palette::Lab;
+use crate::par;
 use crate::progress::Report;
 use crate::projection::from_geo;
-/// Parallélisation des boucles indépendantes (lissage des berges…).
-use crate::par;
 use crate::{Result, build};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Mi-marée, en mètres. Un relevé fait à marée basse viderait les ports : la mer n'est jamais plus bas.
 const TIDE: f64 = 0.;
@@ -197,7 +198,8 @@ fn is_sea(cells: &[usize], site: &Site, field: &Field, scale: f64) -> bool {
 /// CoSIA laisse la mer en blanc, avec la plage : l'eau en est la partie basse. Son niveau est celui de la marée le
 /// jour du relevé, ou la mi-marée si elle est plus haute. Sans LiDAR HD, le fond du port est aussi bruité que le
 /// large : tout le blanc bas est de l'eau.
-pub fn sea(site: &Site, field: &Field, blank: &[bool], scale: f64) -> Vec<bool> {
+/// `tint` : teinte de la photo.
+pub fn sea(site: &Site, field: &Field, blank: &[bool], tint: &[Lab], scale: f64) -> Vec<bool> {
     let known = |i: &usize| blank[*i] && !site.built[*i];
     let mut height: Vec<f64> = (0..blank.len()).filter(known).map(|i| site.ground[i]).collect();
     let low = quantile(&mut height, 0.1);
@@ -207,11 +209,31 @@ pub fn sea(site: &Site, field: &Field, blank: &[bool], scale: f64) -> Vec<bool> 
     if (sea.iter().filter(|w| **w).count() as f64) <= 150. * scale * scale {
         return vec![false; blank.len()];
     }
+    // Au pied d'une falaise, le relevé tend des triangles entre la roche et le large : là où la photo montre la
+    // même eau que plus loin, c'est encore la mer.
+    let usual: Lab = std::array::from_fn(|k| {
+        quantile(&mut (0..sea.len()).filter(|&i| sea[i]).map(|i| tint[i][k]).collect::<Vec<_>>(), 0.5)
+    });
+    let alike = |i: usize| {
+        let hue = (tint[i][1] - usual[1]).hypot(tint[i][2] - usual[2]);
+        usual[2] < -1. && tint[i][2] < -0.5 && tint[i][0] < usual[0] + 8. && hue < 4.
+    };
+    let mut queue: Vec<usize> = (0..sea.len()).filter(|&i| sea[i]).collect();
+    while let Some(i) = queue.pop() {
+        for j in neighbours(field, i) {
+            if !sea[j] && known(&j) && alike(j) {
+                sea[j] = true;
+                queue.push(j);
+            }
+        }
+    }
     // Bateau ou ponton relevé au milieu de l'eau : un blanc que la mer entoure en fait partie.
     let left: Vec<bool> = (0..sea.len()).map(|i| known(&i) && !sea[i]).collect();
     for cells in field.components(&left) {
         let edge = |i: usize| neighbours(field, i).count() < 4;
-        if !cells.iter().any(|&i| edge(i) || neighbours(field, i).any(|j| !blank[j] || site.built[j])) {
+        // Le modèle de terrain ignore les bateaux : ce qui y dépasse est un îlot.
+        let islet = cells.iter().any(|&i| site.ground[i] > top + 1.5);
+        if !islet && !cells.iter().any(|&i| edge(i) || neighbours(field, i).any(|j| !blank[j] || site.built[j])) {
             cells.iter().for_each(|&i| sea[i] = true);
         }
     }
@@ -286,8 +308,9 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early
     }
     let mapped: Vec<bool> = (0..n).map(|i| far[outer(i)]).collect();
     let mut swimming: Vec<bool> = (0..n).map(|i| hints[i] == Hint::Swimming && !mapped[i]).collect();
-    let mut mask: Vec<bool> =
-        (0..n).map(|i| !site.built[i] && (mapped[i] || matches!(hints[i], Hint::Water | Hint::Sea | Hint::Swimming))).collect();
+    let mut mask: Vec<bool> = (0..n)
+        .map(|i| !site.built[i] && (mapped[i] || matches!(hints[i], Hint::Water | Hint::Sea | Hint::Swimming)))
+        .collect();
     // Contours adoucis : ni dent, ni trou d'un seul bloc.
     for _ in 0..2 {
         let before = mask.clone();
@@ -387,7 +410,7 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early
     // Berge que le contour déborde : elle reste à sec.
     for _ in 0..4 {
         let before = mask.clone();
-        for i in (0..n).filter(|&i| before[i] && narrow[i] == f64::MAX && !swimming[i]) {
+        for i in (0..n).filter(|&i| before[i] && narrow[i] == f64::MAX && !swimming[i] && hints[i] != Hint::Sea) {
             if site.ground[i] > level[i] as f64 + 2. && neighbours(field, i).any(|j| !before[j]) {
                 mask[i] = false;
             }
@@ -527,20 +550,25 @@ fn components_of(field: &Field, cells: &[usize], mask: &mut [bool]) -> Vec<Vec<u
 
 /// Rend une nature de sol aux colonnes que `dry` signale, prise chez leurs voisines.
 pub fn spread<T: Copy>(values: &mut [T], dry: &[bool], field: &Field) {
-    let mut left: HashSet<usize> = (0..dry.len()).filter(|&i| dry[i]).collect();
-    while !left.is_empty() {
-        let found: Vec<(usize, T)> = left
+    // De proche en proche, chacune retient la colonne connue la plus proche : pas de traînées.
+    let mut from: Vec<usize> = (0..dry.len()).map(|i| if dry[i] { usize::MAX } else { i }).collect();
+    let at = |i: usize| ((i % field.w) as f64, (i / field.w) as f64);
+    let gap = |i: usize, j: usize| (at(i).0 - at(j).0).hypot(at(i).1 - at(j).1);
+    let mut edge: Vec<usize> = (0..dry.len()).filter(|&i| dry[i] && neighbours(field, i).any(|j| !dry[j])).collect();
+    while !edge.is_empty() {
+        let found: Vec<(usize, usize)> = edge
             .iter()
-            .filter_map(|&i| neighbours(field, i).find(|j| !left.contains(j)).map(|j| (i, values[j])))
+            .filter_map(|&i| {
+                let near = neighbours(field, i).map(|j| from[j]).filter(|&s| s != usize::MAX);
+                near.min_by(|&a, &b| gap(i, a).total_cmp(&gap(i, b))).map(|s| (i, s))
+            })
             .collect();
-        if found.is_empty() {
-            break;
-        }
-        for (i, v) in found {
-            values[i] = v;
-            left.remove(&i);
-        }
+        found.iter().for_each(|&(i, s)| from[i] = s);
+        edge = found.iter().flat_map(|&(i, _)| neighbours(field, i)).filter(|&j| from[j] == usize::MAX).collect();
+        edge.sort_unstable();
+        edge.dedup();
     }
+    (0..dry.len()).filter(|&i| dry[i] && from[i] != usize::MAX).for_each(|i| values[i] = values[from[i]]);
 }
 
 #[cfg(test)]
@@ -567,11 +595,16 @@ mod tests {
             surface: &surface,
             built: &vec![false; n],
             coarse: &vec![coarse; n],
+            deck: &vec![f64::NAN; n],
         })
     }
 
     fn sea(cells: &[usize], ground: f64, top: Option<f64>) -> bool {
         with(&[ground; FIELD.w * FIELD.l], top, |site| is_sea(cells, site, &FIELD, 1.))
+    }
+
+    fn sand() -> Vec<Lab> {
+        vec![[80., 1., 8.]; FIELD.w * FIELD.l]
     }
 
     #[test]
@@ -580,17 +613,20 @@ mod tests {
         let beach = |i: usize| (i / FIELD.w).saturating_sub(14) as f64;
         let ground: Vec<f64> = (0..FIELD.w * FIELD.l).map(|i| 0.2 + 0.1 * beach(i)).collect();
         let blank = vec![true; ground.len()];
-        let wet = with(&ground, None, |site| super::sea(site, &FIELD, &blank, 1.));
+        let wet = with(&ground, None, |site| super::sea(site, &FIELD, &blank, &sand(), 1.));
         assert!((0..ground.len()).all(|i| wet[i] == (beach(i) < 6.)));
         // Relevée à marée basse, elle remonte à la mi-marée et recouvre la vase, même connue de la carte.
         let ebb: Vec<f64> = ground.iter().map(|h| h - 1.5).collect();
         let half: Vec<bool> = (0..ebb.len()).map(|i| i / FIELD.w < 14).collect();
-        let wet = with(&ebb, None, |site| super::sea(site, &FIELD, &half, 1.));
+        let wet = with(&ebb, None, |site| super::sea(site, &FIELD, &half, &sand(), 1.));
         assert!((0..ebb.len()).all(|i| wet[i] == (half[i] || ebb[i] < TIDE)));
         // En altitude, un blanc de la carte n'est qu'un oubli.
         let high: Vec<f64> = ground.iter().map(|h| h + 200.).collect();
-        assert!(!with(&high, None, |site| super::sea(site, &FIELD, &blank, 1.)).contains(&true));
-        assert!(!with(&ground, None, |site| super::sea(site, &FIELD, &vec![false; blank.len()], 1.)).contains(&true));
+        assert!(!with(&high, None, |site| super::sea(site, &FIELD, &blank, &sand(), 1.)).contains(&true));
+        assert!(
+            !with(&ground, None, |site| super::sea(site, &FIELD, &vec![false; blank.len()], &sand(), 1.))
+                .contains(&true)
+        );
     }
 
     #[test]
@@ -599,7 +635,7 @@ mod tests {
         let ground: Vec<f64> =
             (0..FIELD.w * FIELD.l).map(|i| if i / FIELD.w > 20 { 6. } else { (i % 7) as f64 - 2. }).collect();
         let blank = vec![true; ground.len()];
-        let wet = over(&ground, Some(12.), true, |site| super::sea(site, &FIELD, &blank, 1.));
+        let wet = over(&ground, Some(12.), true, |site| super::sea(site, &FIELD, &blank, &sand(), 1.));
         assert!((0..ground.len()).all(|i| wet[i] == (i / FIELD.w <= 20)));
     }
 
