@@ -13,6 +13,7 @@ use crate::par;
 use crate::plants::{self, Crop, Growth, Parcel};
 use crate::progress::{Report, Waiting};
 use crate::projection::from_geo;
+use crate::seabed;
 use crate::street::{self, Mark, Plan, Zone};
 use crate::trees::{Forest, Known, Planted};
 use crate::water::{self, Hint, Water};
@@ -73,6 +74,8 @@ pub struct Paint {
     /// Dalle posée sur le sol, indice dans `blocks`.
     pub slab: Vec<Option<u16>>,
     pub trees: Vec<Planted>,
+    /// Plantes marines : hauteur en blocs.
+    pub weeds: Vec<u8>,
     /// Terre ou herbe : des plantes peuvent y pousser.
     pub soft: Vec<bool>,
     /// Ce qui pousse sur chaque colonne, et les parcelles cultivées.
@@ -512,6 +515,16 @@ impl Window {
 }
 
 impl Field {
+    /// Dénivelé d'un bord à l'autre d'une colonne.
+    pub fn slope(&self, height: &[f64], i: usize) -> f64 {
+        let (x, z) = (i % self.w, i / self.w);
+        let gap = |a: usize, b: usize, span: usize| (height[a] - height[b]) / span.max(1) as f64;
+        let (west, east) = (x.saturating_sub(1), (x + 1).min(self.w - 1));
+        let (north, south) = (z.saturating_sub(1), (z + 1).min(self.l - 1));
+        let row = z * self.w;
+        gap(row + east, row + west, east - west).hypot(gap(south * self.w + x, north * self.w + x, south - north))
+    }
+
     /// Élargit un masque de `r` cases.
     pub fn widen(&self, mask: &[bool], r: usize) -> Vec<bool> {
         let mut mask = mask.to_vec();
@@ -731,6 +744,8 @@ const ROCK: Kind = (Role::Soil, Cover::Rock);
 const SNOW: Kind = (Role::Soil, Cover::Snow);
 /// Plage ou dune, d'une seule teinte, contrairement aux petits sols clairs de la ville.
 const BEACH: Kind = (Role::Soil, Cover::Beach);
+/// Pente la plus forte d'une plage au bord de l'eau, en blocs par bloc.
+const BEACH_SLOPE: f64 = 0.35;
 
 /// Sol pris dans le dégradé de l'herbe à la terre.
 fn grassy(k: Kind) -> bool {
@@ -847,7 +862,37 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             _ => Hint::Natural,
         })
         .collect();
-    let water = water::find(site, &field, &hints, scale, pools, report)?;
+    // Au large, seul le SHOM connaît le fond.
+    let mut low: Vec<f64> = (0..n).filter(|&i| hints[i] == Hint::Water).map(|i| site.ground[i]).collect();
+    let marine = sea.contains(&true) || low.len() as f64 > 150. * scale * scale && quantile(&mut low, 0.5) < 6.;
+    let seabed = marine.then(|| {
+        report("Téléchargement de l'eau", "fonds marins");
+        crate::trace::time("fonds marins", || seabed::load(site, &field))
+    });
+    let seabed = seabed.flatten();
+    let bare: Vec<bool> = nature.iter().map(|k| matches!(k, 0 | 4 | 7)).collect();
+    let tide = seabed::tide(site, &field, &sea, &bare, &tint, seabed.as_ref());
+    let mut hints = hints;
+    let mut patched = None;
+    if let (Some(bed), Some(tide)) = (&seabed, tide) {
+        let (ground, dry) = seabed::uncover(site, &field, &sea, bed, tide);
+        for i in (0..n).filter(|&i| dry[i]) {
+            (classes[i], hints[i], nature[i]) = (Role::Soil, Hint::Natural, 7);
+        }
+        let slope: Vec<f64> = par::map(n, &|i| {
+            if ground[i] == site.ground[i] { site.slope[i] } else { field.slope(&ground, i) }
+        });
+        patched = Some((ground, slope));
+    }
+    let shown;
+    let site = if let Some((ground, slope)) = &patched {
+        shown = Site { ground, slope, ..*site };
+        &shown
+    } else {
+        site
+    };
+    let depths = seabed.as_ref().map(|s| s.height.as_slice());
+    let mut water = water::find(site, &field, &hints, scale, pools, tide, depths, report)?;
     // La carte voit le tablier d'un pont, pas le sol qu'il cache ; de haut, il déborde un peu.
     let covered = field.widen(&(0..n).map(|i| !site.deck[i].is_nan()).collect::<Vec<_>>(), 4);
     let dry: Vec<bool> = (0..n)
@@ -1041,13 +1086,19 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         }
     }
     let mut tides: Vec<f64> =
-        (0..n).filter(|&i| sea[i]).filter_map(|i| water.cells[i]).map(|p| p.level as f64 + 1.).collect();
+        (0..n).filter(|&i| water.salt[i]).filter_map(|i| water.cells[i]).map(|p| p.level as f64 + 1.).collect();
     let tide = quantile(&mut tides, 0.5);
-    let salt: Vec<bool> = (0..n).map(|i| sea[i] && water.cells[i].is_some()).collect();
+    let salt = water.salt.clone();
+    // Platier rocheux : presque plat, mais le relevé du SHOM y accroche la lumière.
+    // Des ressauts l'entourent : un raccord du relevé, sur une plage unie, n'est pas de la roche.
+    let steps: Vec<f64> = site.slope.iter().map(|s| (*s > 0.4) as u8 as f64).collect();
+    let steps = seabed.as_ref().map(|_| field.blur(&steps, &vec![1.; n], 8.).0).unwrap_or_default();
+    let craggy =
+        |i: usize| seabed.as_ref().is_some_and(|b| b.rough[i] > 0.075 && b.height[i] < tide + 4. && steps[i] > 0.2);
     let open: Vec<bool> = (0..n)
         .map(|i| {
             let bare = matches!(nature[i], 0 | 1 | 4 | 7) && matches!(kind[i].0, Role::Soil | Role::Paved);
-            bare && rank[i] == f64::MAX && !covered[i] && !stairways.contains(&i)
+            bare && !craggy(i) && rank[i] == f64::MAX && !covered[i] && !stairways.contains(&i)
         })
         .collect();
     let coast = wild::beach(&field, site.ground, site.slope, &open, &salt, tide);
@@ -1083,6 +1134,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         match sorted[i] {
             Some(Wild::Rock) => kind[i] = ROCK,
             Some(Wild::Snow) => kind[i] = SNOW,
+            Some(Wild::Sand) if craggy(i) => kind[i] = ROCK,
             Some(Wild::Sand) if coast[i] => kind[i] = BEACH,
             // Une terre sombre reste de la terre.
             Some(Wild::Sand) if pale[i] && !pasture[i] || kind[i].0 == Role::Paved => kind[i] = SAND,
@@ -1092,6 +1144,17 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     // Une dune loin de l'eau est aussi une plage.
     let dunes = field.keep(&(0..n).map(|i| kind[i] == SAND && made[i] < 0.15).collect::<Vec<_>>(), 400);
     (0..n).filter(|&i| dunes[i]).for_each(|i| kind[i] = BEACH);
+    // Entre la plage et l'eau, une même pente douce, au-dessus comme au-dessous.
+    let sandy: Vec<bool> = kind.iter().map(|k| *k == BEACH).collect();
+    // Distance à la colonne la plus proche, et son rang.
+    let off = |mask: Vec<bool>| water::shores(&mask.iter().map(|m| !m).collect::<Vec<_>>(), field.w);
+    let to_water = off(water.cells.iter().map(|p| p.is_some_and(|p| !p.swimming)).collect());
+    let to_sand = off(sandy);
+    for i in (0..n).filter(|&i| salt[i]) {
+        if let (Some(p), Some((far, _))) = (water.cells[i].as_mut(), to_sand[i]) {
+            p.dig(p.depth().min(0.5 + BEACH_SLOPE * (far - 1.)));
+        }
+    }
     // Un sol dur sans revêtement connu prend celui de la voie voisine (trottoirs, cours ouvertes).
     let known: Vec<(usize, Cover)> = (0..n)
         .filter(|&i| matches!(kind[i].0, Role::Road | Role::Paved) && kind[i].1 != Cover::Unknown)
@@ -1125,7 +1188,15 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         site.ground[i] + if rocky[i] && bare && rise < 15. { rise.max(0.) } else { 0. }
     });
     let wild: Vec<bool> = (0..n).map(|i| rocky[i] || matches!(kind[i], SNOW | BEACH)).collect();
-    let relief = relief::shape(site, &field, &|i| kind[i].0, &ways, &walls, &rocky, &wild, &crest);
+    let mut relief = relief::shape(site, &field, &|i| kind[i].0, &ways, &walls, &rocky, &wild, &crest);
+    // Vaut aussi pour le ruisseau qui traverse la plage.
+    for i in (0..n).filter(|&i| kind[i] == BEACH) {
+        if let Some((pool, far)) = to_water[i].and_then(|(far, j)| Some((water.cells[j]?, far))) {
+            // De plus en plus libre en s'éloignant : une dune garde sa pente.
+            let most = pool.level as f64 + 0.5 + BEACH_SLOPE * far + 0.02 * far * far;
+            relief.height[i] = relief.height[i].min(most);
+        }
+    }
     let mut level: Vec<i32> =
         (0..n).map(|i| water.cells[i].map_or(relief.level[i].max(water.shore[i]), |p| p.bed)).collect();
     // Neige : la couche dit la hauteur au huitième de bloc près. Sable : une dalle, au demi-bloc.
@@ -1137,6 +1208,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             layer[i] = if kind[i] == SNOW { (8. * top.fract()) as u8 } else { 4 * (top.fract() >= 0.5) as u8 };
         }
     }
+    (0..n).filter(|&i| water.cells[i].is_some_and(|p| p.half)).for_each(|i| layer[i] = 4);
     let walked = |i: usize| matches!(kind[i].0, Role::Road | Role::Paved | Role::Walk | Role::Path);
     // Un sentier au bord du vide n'en fait pas un mur.
     let natural: Vec<bool> = (0..n)
@@ -1319,7 +1391,7 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
     }
 
     let mut kinds: Vec<Kind> = kind.clone();
-    kinds.retain(|k| !grassy(*k) && ![ROCK, SNOW, BEACH].contains(k));
+    kinds.retain(|k| !grassy(*k) && ![ROCK, SNOW, BEACH].contains(k) && k.0 != Role::Water);
     kinds.sort();
     kinds.dedup();
     let total = kinds.len();
@@ -1360,7 +1432,6 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             std::array::from_fn(|c| quantile(&mut seen.iter().map(|&i| color[i][c]).collect::<Vec<_>>(), 0.5))
         } else {
             match role {
-                Role::Water => palette::from_srgb([126, 114, 92]),
                 Role::Swimming => palette::from_srgb([158, 196, 204]),
                 Role::Walk | Role::Track => palette::from_srgb([150, 148, 143]),
                 Role::Path | Role::Crop => palette::from_srgb([140, 120, 92]),
@@ -1460,17 +1531,10 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
             }
         }
 
-        // Le fond s'assombrit avec la profondeur.
-        for &i in &cells {
-            if let Some(p) = water.cells[i] {
+        if role == Role::Swimming {
+            for &i in &cells {
                 let (x, z) = ((i % field.w) as f64, (i / field.w) as f64);
-                let made = noise(x / 7., z / 7., 1) + noise(x / 2.5, z / 2.5, 2) - 1.;
-                let depth = (p.level - p.bed) as f64;
-                lightness[i] = if p.swimming {
-                    center[0] + made
-                } else {
-                    5. * made + if depth > 0. { 61. - 3.5 * depth } else { 50. }
-                };
+                lightness[i] = center[0] + noise(x / 7., z / 7., 1) + noise(x / 2.5, z / 2.5, 2) - 1.;
             }
         }
 
@@ -1594,7 +1658,9 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         }
     }
     let sandy: Vec<usize> = (0..n).filter(|&i| kind[i] == BEACH).collect();
-    if !sandy.is_empty() {
+    let wet = (0..n).any(|i| salt[i]);
+    let mut sand = None;
+    if !sandy.is_empty() || wet {
         report("Choix des blocs", label(BEACH));
         let shown: Vec<Lab> = rgb.iter().map(|c| c.map_or([0.; 3], palette::oklab)).collect();
         let seen = mask(&|i| clear[i] && kind[i] == BEACH && !shade[i]);
@@ -1608,35 +1674,72 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         let first = out.blocks.len() as u16;
         out.blocks.extend(shore.blocks.iter().map(|b| b.state.clone()));
         out.colors.extend(shore.blocks.iter().map(|b| b.color));
-        // Le sable continue sous l'eau, de plus en plus sombre.
-        let mut reach = vec![0.; n];
-        let mut edge: Vec<usize> = sandy.iter().copied().filter(|&i| coast[i]).collect();
-        for step in 1..45 {
-            let near = edge.iter().flat_map(|&i| neighbours(&field, i));
-            let mut next: Vec<usize> = near.filter(|&j| salt[j] && reach[j] == 0.).collect();
-            next.sort_unstable();
-            next.dedup();
-            next.iter().for_each(|&j| reach[j] = step as f64);
-            edge = next;
-        }
         for i in 0..n {
             let (x, z) = ((i % field.w) as f64, (i / field.w) as f64);
             let wave = 0.65 * noise(x / 11., z / 11., 81) + 0.35 * noise(x / 4., z / 4., 82) - 0.5;
             let blend = if shore.pebbles { 0.35 } else { 0.92 };
             let chance = blend * noise(x / 2.4, z / 2.4, 83) + (1. - blend) * hash(x as i64, z as i64, 84);
-            let light = if kind[i] == BEACH {
+            if kind[i] != BEACH {
+                continue;
+            }
+            let light = {
                 let seen = if support[i] > 1. { (near[i] - photo[0]).clamp(-10., 5.) } else { 0. };
                 // La dernière vague mouille le bas de la plage.
                 let above = relief.height[i] - tide + 0.8 * wave;
                 let wet = if coast[i] { ((1.1 - above) / 0.8).clamp(0., 1.) } else { 0. };
                 (shore.color[0] + 0.8 * seen + 4. * wave - 9. * wet).max(shore.wet)
-            } else if let (true, Some(p)) = (reach[i] > 0. && reach[i] < 30. + 28. * wave, water.cells[i]) {
-                shore.color[0] - 9. - 3. * (p.level - p.bed) as f64 + 4. * wave
-            } else {
-                continue;
             };
             out.cells[i] = first + shore.pick(light, chance) as u16;
         }
+        // Aucun bloc ne fonce un sable blanc sans virer au rose : sous l'eau, il prend la teinte d'un sable ordinaire.
+        if !shore.pebbles && shore.color[2] < 7. {
+            let tan = wild::shore(&catalog.blocks, palette::from_srgb([214, 200, 168]));
+            let first = out.blocks.len() as u16;
+            sand = tan.map(|s| (s, first));
+            for b in sand.iter().flat_map(|s| &s.0.blocks) {
+                out.blocks.push(b.state.clone());
+                out.colors.push(b.color);
+            }
+        } else {
+            sand = Some((shore, first));
+        }
+    }
+    // Fond de l'eau : sable, vase, cailloux, roche ou herbier.
+    if kind.iter().any(|k| k.0 == Role::Water) {
+        report("Choix des blocs", "fond de l'eau");
+        let [lon, lat] = site.geo[n / 2];
+        let floor = seabed::Floor {
+            field: &field,
+            pools: &water.cells,
+            salt: &salt,
+            bed: seabed.as_ref(),
+            photo: &tint,
+            rocky: &rocky,
+            warm: lat < 44. && lon > 2.5,
+            sand: sand.as_ref().map_or(80., |s| s.0.color[0]),
+        };
+        let floor = floor.sort();
+        let mut ramps: HashMap<seabed::Matter, (wild::Shore, u16)> = HashMap::new();
+        for i in 0..n {
+            let Some((matter, light)) = floor[i] else { continue };
+            let (x, z) = ((i % field.w) as f64, (i / field.w) as f64);
+            let chance = 0.85 * noise(x / 2.4, z / 2.4, 83) + 0.15 * hash(x as i64, z as i64, 84);
+            let (ramp, first) = match (matter, &sand) {
+                (seabed::Matter::Sand, Some(s)) => s,
+                _ => &*ramps.entry(matter).or_insert_with(|| {
+                    let blocks = matter.blocks(&catalog.blocks);
+                    let first = out.blocks.len() as u16;
+                    out.blocks.extend(blocks.iter().map(|b| b.state.clone()));
+                    out.colors.extend(blocks.iter().map(|b| b.color));
+                    (wild::Shore { color: [0.; 3], blocks, pebbles: false, wet: 0. }, first)
+                }),
+            };
+            if ramp.blocks.is_empty() {
+                return Err("aucun bloc utilisable pour le fond de l'eau".into());
+            }
+            out.cells[i] = first + ramp.pick(light, chance) as u16;
+        }
+        out.weeds = seabed::sprout(&floor, &water.cells, field.w);
     }
     // Bordures : l'escalier dont la couleur se rapproche le plus du bloc remplacé.
     let closest = |color: Lab| {
@@ -1695,10 +1798,12 @@ pub fn paint(site: &Site, catalog: &Catalog, early: Early, report: Report) -> Re
         }
         let own = out.colors[out.cells[i] as usize];
         let gap = |b: &Block| (b.color[0] - own[0]).hypot(2.5 * (b.color[1] - own[1]).hypot(b.color[2] - own[2]));
-        let smooth = catalog.slabs.iter().filter(|b| b.motif < 6. && gap(b) < 12.);
+        // Sous l'eau, un motif ne se voit guère.
+        let (motif, most) = if water.cells[i].is_some() { (8., 10.) } else { (6., 12.) };
+        let smooth = catalog.slabs.iter().filter(|b| b.motif < motif && gap(b) < most);
         // Sans dalle de la même teinte, mieux vaut une vraie marche.
         let Some(slab) = smooth.min_by(|a, b| gap(a).total_cmp(&gap(b))) else { continue };
-        let state = format!("{}[type=bottom,waterlogged=false]", slab.state);
+        let state = format!("{}[type=bottom,waterlogged={}]", slab.state, water.cells[i].is_some());
         out.slab[i] = Some(*added.entry(state).or_insert_with_key(|state| {
             out.blocks.push(state.clone());
             out.colors.push(slab.color);

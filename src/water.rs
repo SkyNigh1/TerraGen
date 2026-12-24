@@ -26,7 +26,22 @@ pub struct Pool {
     pub level: i32,
     /// Bloc du fond ; égal à `level` sur un seuil, sans eau au-dessus.
     pub bed: i32,
+    /// Une dalle noyée sur le fond : il remonte d'un demi-bloc.
+    pub half: bool,
     pub swimming: bool,
+}
+
+impl Pool {
+    /// Bloc de fond et dalle pour une profondeur en blocs, au demi-bloc près.
+    pub fn dig(&mut self, depth: f64) {
+        let halves = (2. * depth).round().max(1.) as i32;
+        self.bed = self.level - (halves + 1) / 2;
+        self.half = halves % 2 == 1;
+    }
+
+    pub fn depth(&self) -> f64 {
+        (self.level - self.bed) as f64 - 0.5 * self.half as u8 as f64
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +49,8 @@ pub struct Water {
     pub cells: Vec<Option<Pool>>,
     /// Hauteur minimale du sol, pour que la rive retienne l'eau.
     pub shore: Vec<i32>,
+    /// Eau de mer.
+    pub salt: Vec<bool>,
 }
 
 /// Indications de la carte de couverture du sol, par colonne.
@@ -128,7 +145,7 @@ fn thread(f: &Footprint, site: &Site, field: &Field, scale: f64) -> Option<Threa
 }
 
 /// Distance à la rive la plus proche, et cette rive. `None` : pas de rive connue.
-fn shores(mask: &[bool], w: usize) -> Vec<Option<(f64, usize)>> {
+pub fn shores(mask: &[bool], w: usize) -> Vec<Option<(f64, usize)>> {
     const FAR: (u64, usize) = (u64::MAX, usize::MAX);
     let l = mask.len() / w;
     // Au carré, en nombres entiers : même ordre, sans racine à chaque comparaison.
@@ -273,7 +290,18 @@ impl Early {
 }
 
 /// `scale` : blocs par mètre.
-pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early, report: Report) -> Result<Water> {
+/// `tide` : niveau de la mer, s'il est connu ; `bed` : altitude relevée de son fond, ou NaN.
+#[allow(clippy::too_many_arguments)]
+pub fn find(
+    site: &Site,
+    field: &Field,
+    hints: &[Hint],
+    scale: f64,
+    early: Early,
+    tide: Option<f64>,
+    bed: Option<&[f64]>,
+    report: Report,
+) -> Result<Water> {
     report("Téléchargement de l'eau", "rivières et étangs, ruisseaux");
     let (areas, lines) = (job::collect(early.areas), job::collect(early.lines));
     report("Calcul de l'eau", "contours");
@@ -333,7 +361,7 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early
         let marked = cells.iter().filter(|&&i| hints[i] == Hint::Sea).count() * 2 > cells.len();
         if marked || !known && is_sea(&cells, site, field, scale) {
             for &i in &cells {
-                height[i] = if site.coarse[i] { TIDE } else { height[i].max(TIDE) };
+                height[i] = tide.unwrap_or(if site.coarse[i] { TIDE } else { height[i].max(TIDE) });
                 (sea[i], swimming[i]) = (true, false);
                 still[i] = areas.len() + 1 + id;
             }
@@ -497,13 +525,29 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early
         })
         .collect();
     let (steep, _) = field.blur(&steep, &wet, 4.);
+    // Au large, la moyenne de toute la côte voisine : la rive la plus proche seule tracerait des rayons.
+    let coast: Vec<bool> = (0..n).map(|i| !mask[i] && neighbours(field, i).any(|j| sea[j])).collect();
+    let abrupt: Vec<f64> =
+        (0..n).map(|i| (site.built[i] || hints[i] == Hint::Hard || site.slope[i] > 1.) as u8 as f64).collect();
+    let (abrupt, support) = field.blur(&abrupt, &coast.iter().map(|&c| c as u8 as f64).collect::<Vec<_>>(), 30.);
+    let near_coast: Vec<f64> = support.iter().map(|s| (s / 10.).min(1.)).collect();
+    let abrupt: Vec<f64> = abrupt.iter().map(|v| if v.is_nan() { 0. } else { *v }).collect();
+    let abrupt = crate::seabed::fill(&abrupt, &near_coast, w);
 
-    let mut water = Water { cells: vec![None; n], shore: vec![i32::MIN; n] };
+    let mut water = Water { cells: vec![None; n], shore: vec![i32::MIN; n], salt: Vec::new() };
     for i in (0..n).filter(|&i| mask[i]) {
         let (x, z) = ((i % w) as f64, (i / w) as f64);
         let width = 2. * half[i] / scale;
         let depth = if swimming[i] {
             if width < 2.5 { 1. } else { 2. }
+        } else if let Some(floor) = bed.map(|b| b[i]).filter(|h| sea[i] && !h.is_nan()) {
+            // Même arrondi que le sable de la plage : la pente continue sous l'eau.
+            level[i] as f64 + 0.5 - floor
+        } else if sea[i] {
+            let d = distance[i] / scale;
+            let cliff = abrupt[i];
+            let slope = 0.3 + 0.05 * d.powf(0.85) + cliff * (1.5 + 0.05 * d);
+            slope.min(12.) + 1.6 * (noise(x / 40., z / 40., 21) - 0.5) * (d / 30.).min(1.)
         } else {
             // Loi usuelle largeur-profondeur : 1 m pour 3 m de large, 3 m pour 50, 4,5 m pour 130.
             let full = 0.6 * width.powf(0.42);
@@ -514,13 +558,18 @@ pub fn find(site: &Site, field: &Field, hints: &[Hint], scale: f64, early: Early
         };
         // Au bord d'une marche, un seuil de cailloux affleure et retient le bief du haut.
         let sill = neighbours(field, i).any(|j| mask[j] && level[j] < level[i]);
-        let bed = if sill { level[i] } else { level[i] - (depth.round() as i32).max(1) };
-        water.cells[i] = Some(Pool { level: level[i], bed, swimming: swimming[i] });
+        let mut pool = Pool { level: level[i], bed: level[i], half: false, swimming: swimming[i] };
+        if !sill {
+            // Un quai tombe dans l'eau, une berge y descend.
+            pool.dig(if swimming[i] || steep[i] > 0.5 { depth.max(1.) } else { depth });
+        }
+        water.cells[i] = Some(pool);
     }
     for i in (0..n).filter(|&i| !mask[i]) {
         let wet = neighbours(field, i).filter_map(|j| water.cells[j]);
         water.shore[i] = wet.map(|p| p.level).max().unwrap_or(i32::MIN);
     }
+    water.salt = sea;
     Ok(water)
 }
 

@@ -1,9 +1,10 @@
 //! `cargo run --example vue -- <entrée.schem> <sortie.png> <lacet°> <tangage°> [zoom] [x y z] [recul]` : vue 3D avec les vrais
 //! modèles de blocs. Avec `recul`, tout ce qui est plus près que cette distance du point visé est coupé.
+//! `VUE_SEC=1` vide l'eau.
 //! Lacet 0 : on regarde vers le nord, donc la face sud.
 
 use mc_exporter::mesh::{ExportOptions, Progress, Selection, build_mesh};
-use mc_exporter::{schem, world::Source};
+use mc_exporter::world::Source;
 use std::sync::Arc;
 use terragen::{Result, minecraft};
 
@@ -13,8 +14,7 @@ const H: usize = 1000;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let reg = minecraft::load_registry(&minecraft::find_jar().ok_or("jar introuvable")?)?;
-    let s = schem::load(std::path::Path::new(&args[0]), &reg)?;
-    let size = s.size;
+    let (size, world) = minecraft::load(&reg, std::path::Path::new(&args[0]), &|_, _| {})?;
     // `VUE_HAUT=9` coupe tout ce qui dépasse, pour voir sous les arbres.
     let top = std::env::var("VUE_HAUT").ok().and_then(|v| v.parse().ok()).unwrap_or(size[1] - 1);
     let sel = Selection { x0: 0, y0: 0, z0: 0, x1: size[0] - 1, y1: top, z1: size[2] - 1 };
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         ambient_occlusion: true,
         ..Default::default()
     };
-    let mesh = build_mesh(&reg, &Source::Mem(Arc::new(s.world)), sel, &opts, &Progress::new())?;
+    let mesh = build_mesh(&reg, &Source::Mem(Arc::new(world)), sel, &opts, &Progress::new())?;
     let (yaw, pitch) = (args[2].parse::<f32>()?.to_radians(), args[3].parse::<f32>()?.to_radians());
     let zoom: f32 = args.get(4).map_or(Ok(1.), |z| z.parse())?;
 
@@ -49,6 +49,10 @@ fn main() -> Result<()> {
     let mut image = image::RgbImage::from_pixel(W as u32, H as u32, image::Rgb([150, 185, 225]));
     let mut quads: Vec<_> =
         mesh.quads.iter().filter_map(|q| Some((q, reg.assets.texture(&reg.tex_name(q.mat.tex))?))).collect();
+    // `VUE_SEC=1` vide l'eau, pour voir le fond.
+    if std::env::var_os("VUE_SEC").is_some() {
+        quads.retain(|q| !reg.tex_name(q.0.mat.tex).contains("water_"));
+    }
     // Le verre se dessine après le reste, du plus loin au plus près.
     let far = |p: &[[f32; 3]; 4]| p.iter().map(|p| view(*p)[2]).sum::<f32>();
     quads.sort_by(|a, b| {

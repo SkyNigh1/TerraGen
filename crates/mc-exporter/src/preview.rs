@@ -9,7 +9,7 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const SHADER: &str = r#"
 struct U { vp: mat4x4<f32> };
@@ -37,7 +37,8 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @loca
 
 /// CPU-side geometry, one batch per material
 pub struct PreviewMesh {
-    pub batches: Vec<Batch>,
+    /// emptied once sent to the GPU: a large scene must not stay in memory twice
+    batches: Mutex<Vec<Batch>>,
     /// half size of the bounding box (for the initial camera distance)
     pub radius: f32,
     /// world position of the mesh origin
@@ -46,8 +47,8 @@ pub struct PreviewMesh {
 }
 
 pub struct Batch {
-    verts: Vec<f32>,
-    idx: Vec<u32>,
+    /// 4 vertices of 6 little-endian floats per quad
+    verts: Vec<u8>,
     tex_w: u32,
     tex_h: u32,
     rgba: Vec<u8>,
@@ -56,54 +57,74 @@ pub struct Batch {
 
 /// 96 bytes of vertices per quad
 const BATCH_QUADS: usize = 1 << 20;
+const QUAD_BYTES: usize = 96;
+/// Quads released at once while they are converted
+const RELEASE: usize = 1 << 18;
+
+/// Unit normal, None for a degenerate quad
+fn normal(p: &[[f32; 3]; 4]) -> Option<[f32; 3]> {
+    let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+    let e2 = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    (l >= 1e-12).then(|| n.map(|v| v / l))
+}
 
 impl PreviewMesh {
-    pub fn build(reg: &Registry, mesh: &Mesh) -> PreviewMesh {
+    pub fn build(reg: &Registry, mut mesh: Mesh) -> PreviewMesh {
         let sel = mesh.sel;
         let c = [(sel.x1 - sel.x0 + 1) as f32 / 2.0, (sel.y0 + sel.y1 + 1) as f32 / 2.0, (sel.z1 - sel.z0 + 1) as f32 / 2.0];
         let radius = (c[0] * c[0] + ((sel.y1 - sel.y0 + 1) as f32 / 2.0).powi(2) + c[2] * c[2]).sqrt().max(4.0);
-        let mut by_mat: HashMap<(MatKey, usize), (Vec<f32>, Vec<u32>)> = HashMap::new();
+        let quads = mesh.quads.len();
         // a GPU buffer holds at most 256 MB: common materials are split over several batches
-        let mut count: HashMap<MatKey, usize> = HashMap::new();
-        for q in &mesh.quads {
-            let p = q.pos;
-            let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-            let e2 = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
-            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if l < 1e-12 {
-                continue;
-            }
-            let n = n.map(|v| v / l);
-            // Minecraft-like directional shading
-            let shade = n[1] * n[1] * if n[1] > 0.0 { 1.0 } else { 0.5 } + n[2] * n[2] * 0.8 + n[0] * n[0] * 0.6;
-            let seen = count.entry(q.mat).or_default();
-            let (v, idx) = by_mat.entry((q.mat, *seen / BATCH_QUADS)).or_default();
-            *seen += 1;
-            let base = (v.len() / 6) as u32;
-            for k in 0..4 {
-                let s = shade * q.light[k] as f32 / 255.0;
-                v.extend_from_slice(&[p[k][0] - c[0], p[k][1] - c[1], p[k][2] - c[2], q.uv[k][0], 1.0 - q.uv[k][1], s]);
-            }
-            idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        let mut left: HashMap<MatKey, usize> = HashMap::new();
+        for q in mesh.quads.iter().filter(|q| normal(&q.pos).is_some()) {
+            *left.entry(q.mat).or_default() += 1;
         }
-        let mut batches: Vec<Batch> = by_mat
-            .into_iter()
-            .map(|((m, _), (verts, idx))| {
-                let img = material_image(reg, &m);
-                Batch { verts, idx, tex_w: img.w, tex_h: img.h, rgba: img.rgba, translucent: img.translucent }
-            })
+        let mut by_mat: HashMap<MatKey, Vec<Vec<u8>>> = left
+            .iter()
+            .map(|(m, n)| (*m, (0..*n).step_by(BATCH_QUADS).map(|at| vec![0; BATCH_QUADS.min(n - at) * QUAD_BYTES]).collect()))
             .collect();
+        // from the end, so that the quads already converted are given back to the system along the way
+        while !mesh.quads.is_empty() {
+            let tail = mesh.quads.split_off(mesh.quads.len().saturating_sub(RELEASE));
+            mesh.quads.shrink_to_fit();
+            for q in tail.iter().rev() {
+                let Some(n) = normal(&q.pos) else { continue };
+                // Minecraft-like directional shading
+                let shade = n[1] * n[1] * if n[1] > 0.0 { 1.0 } else { 0.5 } + n[2] * n[2] * 0.8 + n[0] * n[0] * 0.6;
+                let (Some(rank), Some(parts)) = (left.get_mut(&q.mat), by_mat.get_mut(&q.mat)) else { continue };
+                *rank -= 1;
+                let at = *rank % BATCH_QUADS * QUAD_BYTES;
+                let out = &mut parts[*rank / BATCH_QUADS][at..at + QUAD_BYTES];
+                for (k, vertex) in out.chunks_exact_mut(QUAD_BYTES / 4).enumerate() {
+                    let p = q.pos[k];
+                    let s = shade * q.light[k] as f32 / 255.0;
+                    let values = [p[0] - c[0], p[1] - c[1], p[2] - c[2], q.uv[k][0], 1.0 - q.uv[k][1], s];
+                    vertex.chunks_exact_mut(4).zip(values).for_each(|(b, v)| b.copy_from_slice(&v.to_le_bytes()));
+                }
+            }
+        }
+        let mut batches: Vec<Batch> = Vec::new();
+        for (m, parts) in by_mat {
+            let img = material_image(reg, &m);
+            batches.extend(parts.into_iter().map(|verts| Batch {
+                verts,
+                tex_w: img.w,
+                tex_h: img.h,
+                rgba: img.rgba.clone(),
+                translucent: img.translucent,
+            }));
+        }
         // opaque first, translucent last
         batches.sort_by_key(|b| b.translucent);
         let origin = [sel.x0 as f32 + c[0], c[1], sel.z0 as f32 + c[2]];
-        PreviewMesh { batches, radius, origin, quads: mesh.quads.len() }
+        PreviewMesh { batches: Mutex::new(batches), radius, origin, quads }
     }
 }
 
 struct GpuBatch {
     vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
     count: u32,
     tex: wgpu::BindGroup,
     translucent: bool,
@@ -118,6 +139,8 @@ pub struct Renderer {
     uniform_bg: wgpu::BindGroup,
     srgb: bool,
     batches: Vec<GpuBatch>,
+    /// two triangles per quad, the same for every batch
+    indices: Option<wgpu::Buffer>,
     generation: u64,
 }
 
@@ -225,6 +248,7 @@ pub fn init(rs: &egui_wgpu::RenderState) {
         uniform_bg,
         srgb: rs.target_format.is_srgb(),
         batches: Vec::new(),
+        indices: None,
         generation: 0,
     };
     rs.renderer.write().callback_resources.insert(r);
@@ -251,16 +275,22 @@ impl CallbackTrait for Frame {
             r.generation = self.generation;
             r.batches.clear();
             if let Some(m) = &self.mesh {
-                for b in &m.batches {
+                let batches = std::mem::take(&mut *m.batches.lock().unwrap_or_else(PoisonError::into_inner));
+                let most = batches.iter().map(|b| b.verts.len() / QUAD_BYTES).max().unwrap_or(0) as u32;
+                let indices: Vec<u8> = (0..most)
+                    .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k))
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                r.indices = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: &indices,
+                    usage: wgpu::BufferUsages::INDEX,
+                }));
+                for b in batches {
                     let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: None,
-                        contents: &b.verts.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
+                        contents: &b.verts,
                         usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: None,
-                        contents: &b.idx.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(),
-                        usage: wgpu::BufferUsages::INDEX,
                     });
                     let size = wgpu::Extent3d { width: b.tex_w, height: b.tex_h, depth_or_array_layers: 1 };
                     let format = if r.srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
@@ -289,7 +319,7 @@ impl CallbackTrait for Frame {
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&r.sampler) },
                         ],
                     });
-                    r.batches.push(GpuBatch { vb, ib, count: b.idx.len() as u32, tex: bg, translucent: b.translucent });
+                    r.batches.push(GpuBatch { vb, count: (b.verts.len() / QUAD_BYTES * 6) as u32, tex: bg, translucent: b.translucent });
                 }
             }
         }
@@ -300,13 +330,14 @@ impl CallbackTrait for Frame {
 
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, res: &CallbackResources) {
         let Some(r) = res.get::<Renderer>() else { return };
+        let Some(indices) = &r.indices else { return };
         pass.set_bind_group(0, &r.uniform_bg, &[]);
+        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
         for translucent in [false, true] {
             pass.set_pipeline(if translucent { &r.blend } else { &r.cut });
             for b in r.batches.iter().filter(|b| b.translucent == translucent) {
                 pass.set_bind_group(1, &b.tex, &[]);
                 pass.set_vertex_buffer(0, b.vb.slice(..));
-                pass.set_index_buffer(b.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..b.count, 0, 0..1);
             }
         }

@@ -226,7 +226,7 @@ pub fn ices(blocks: &[Block], color: Lab, spread: f64) -> Vec<&Block> {
 }
 
 /// Joints et rivets trahissent la main de l'homme.
-fn built(b: &Block) -> bool {
+pub fn built(b: &Block) -> bool {
     ["brick", "tiles", "planks", "iron_block", "chiseled", "cut_"].iter().any(|k| b.state.contains(k))
 }
 

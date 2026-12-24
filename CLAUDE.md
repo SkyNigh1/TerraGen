@@ -27,6 +27,8 @@ VUE_HAUT=9 ./target/release/examples/vue <in.schem> <out.png> 200 30 6
 TERRAGEN_FACADES=<dossier existant> ./target/release/terragen gen ...
 # Élévation de chaque pont : les deux faces relevées, puis ce qui est construit
 TERRAGEN_PONTS=<dossier existant> ./target/release/terragen gen ...
+# Sans l'eau, pour voir le fond
+VUE_SEC=1 ./target/release/examples/vue <in.schem> <out.png> 0 89 1.5
 # Où passe le temps, étape par étape et serveur par serveur
 TERRAGEN_TEMPS=1 ./target/release/terragen gen ...
 ```
@@ -42,6 +44,7 @@ Zones de référence :
 | `src/build.rs` | assemble tout : relief, emprises, sol, bâtiments, arbres → `Scene` |
 | `src/ground.rs`, `relief.rs`, `water.rs`, `street.rs` | sol, terrasses et murs, eau, rues et bordures |
 | `src/wild.rs` | roche, neige, plages : ce qui les distingue, matière des falaises et du sable |
+| `src/seabed.rs` | fond de l'eau : profondeur et rochers du SHOM, marée de la photo, sable, vase, herbiers |
 | `src/bridge.rs` | ponts : tablier, piles, arches, treillis, câbles, garde-corps, d’après le nuage de points |
 | `src/cloud.rs` | nuage de points LiDAR HD, lu par morceaux (COPC), le long des ponts seulement |
 | `src/house.rs` | murs, fenêtres, toits ; `copy` (façade photographiée), `imitate` (voisin) |
@@ -58,7 +61,7 @@ Zones de référence :
 | `src/estimate.rs`, `trace.rs` | durée probable d'une zone, mesures |
 | `src/projection.rs` | projection BTE, portée de Terra++ |
 | `src/schem.rs`, `gzip.rs` | écriture du `.schem`, compression |
-| `src/sketch.rs` | modèle réduit du `.schem`, pour l'aperçu 3D des zones immenses |
+| `src/sketch.rs` | relecture du `.schem` au fil de l'eau pour l'aperçu 3D, et son modèle réduit pour les zones immenses |
 | `src/app.rs`, `map.rs` | interface, carte |
 | `crates/mc-exporter` | copie du dépôt MC Exporter (modèles de blocs, aperçu 3D) |
 
@@ -82,6 +85,7 @@ Zones de référence :
 
 - `trapdoor[facing=north,open=true]` : le panneau est du côté **sud** de la case.
 - Les photos doivent rester compressées en mémoire : des centaines de vues ouvertes saturent la RAM.
+- Aperçu 3D : ne jamais déplier un `.schem` bloc par bloc (`mc_exporter::schem::load`), une montagne de 760 blocs de haut y prenait 6 Go. Passer par `minecraft::load`.
 - Overpass refuse les demandes rapprochées, d'où les relances espacées dans `ign::openstreetmap`.
 - L'IGN renvoie parfois ses erreurs en XML avec un code 200, et laisse parfois une image deux minutes sans réponse.
 - `panoramax.openstreetmap.fr` admet une soixantaine de photos d'affilée, puis une par seconde : c'est ce qui dure le plus à froid.
@@ -89,6 +93,8 @@ Zones de référence :
 - Sous un pont, le LiDAR voit aussi les camions (jusqu'à 4,5 m), les bateaux et les arbres : voir `TRUCK` et le test `piles_relevees_seulement`.
 - Ponts en maçonnerie : les piles se lisent aux avant-becs (en plan), les arches s'ajustent sur les points de rive, et les demi-lunes du parapet trahissent des piles cachées. Un bateau arrêté sous l'arche ressemble à une pile. Après une retouche, revoir les ponts de l'île de la Cité, Chaumont, Garabit, Pont de Pierre et Aquitaine.
 - Nature : CoSIA range roche, sable et éboulis ensemble (« sol nu »), lit une falaise à l'ombre comme de l'eau et un tablier de pont comme du sol dur. C'est le relief qui tranche (`wild::sort`). Après une retouche, revoir Étretat, Ploumanac'h, l'aiguille du Midi, la dune du Pilat, Millau et des plages de ville (Biarritz, Saint-Malo, Nice) ; Montmartre ne doit pas changer.
+- Fonds marins : le SHOM ne donne ses altitudes qu'en image colorée et ombrée (le format brut de son serveur est vide de sens). `seabed::read` lit l'altitude dans la teinte et le relief dans la clarté ; certaines teintes couvrent plusieurs mètres. Pas de relevé à La Baule ni au large de Ploumanac'h : la profondeur y est estimée. Après une retouche, revoir Donnant (Belle-Île), Pampelonne (herbiers), Palombaggia, Nice, Biarritz, La Baule et la Seine au Pont Neuf.
+- Le niveau de la mer est celui de la photo (`seabed::tide`), sinon la plage finit en haut d'un mur.
 - Le modèle de terrain de l'IGN prend parfois un arc métallique pour du sol (Garabit).
 - Un fil se lance avec `par::spawn`, sinon l'annulation ne l'atteint pas ; pas de `job::check` sous verrou.
 - Pas de LiDAR HD partout (Belle-Île par exemple) : l'ancien relief est fusionné dans les mêmes grilles, mais il est faux de plusieurs mètres sur l'eau. Là (`Site::coarse`), c'est CoSIA qui situe la mer.

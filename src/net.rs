@@ -66,6 +66,8 @@ fn rule(host: &str) -> (usize, Duration) {
     let (parallel, seconds) = match host {
         "data.geopf.fr" => (6, 120),
         "opendata.paris.fr" => (3, 60),
+        // Facultatif : un serveur lent ne doit pas retenir la carte.
+        "services.data.shom.fr" => (4, 30),
         "api.panoramax.xyz" => (4, 60),
         h if h.contains("overpass") || h == "maps.mail.ru" => (2, 25),
         _ => (8, 60),
@@ -230,9 +232,7 @@ fn exchange(
             let ask = if let Some(range) = range { ask.header("Range", range) } else { ask };
             ask.config().timeout_recv_response(Some(wait)).build().call()
         }
-        Some(data) => {
-            AGENT.post(url).config().timeout_recv_response(Some(wait)).build().send_form([("data", data)])
-        }
+        Some(data) => AGENT.post(url).config().timeout_recv_response(Some(wait)).build().send_form([("data", data)]),
     };
     let took = start.elapsed().as_secs_f64();
     let mut response = match sent {
@@ -360,9 +360,14 @@ impl Kind {
         if good {
             return Ok(());
         }
-        let text: String = String::from_utf8_lossy(&data[..data.len().min(300)]).chars().filter(|c| !c.is_control()).collect();
+        let text: String =
+            String::from_utf8_lossy(&data[..data.len().min(300)]).chars().filter(|c| !c.is_control()).collect();
         // L'IGN décrit certaines erreurs en XML avec un code 200.
-        Err(if text.trim_start().starts_with('<') { format!("erreur du serveur : {text}") } else { "réponse incomplète".into() })
+        Err(if text.trim_start().starts_with('<') {
+            format!("erreur du serveur : {text}")
+        } else {
+            "réponse incomplète".into()
+        })
     }
 }
 
@@ -402,7 +407,8 @@ fn transfer(url: &str, form: Option<&str>, kind: Kind) -> Result<Vec<u8>> {
         };
         broken += 1;
         // Un serveur qui vient de tomber n'a droit qu'à un essai : chacun peut coûter une minute.
-        let down = lock(&HOSTS).get(host).is_some_and(|h| h.down.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
+        let down =
+            lock(&HOSTS).get(host).is_some_and(|h| h.down.is_some_and(|t| t.elapsed() < Duration::from_secs(120)));
         if broken >= TRIES || down {
             lock(&HOSTS).get_mut(host).into_iter().for_each(|h| h.down = Some(Instant::now()));
             return Err(format!("téléchargement impossible : {error}").into());
@@ -582,7 +588,8 @@ mod tests {
 
     #[test]
     fn une_page_d_erreur_n_est_pas_une_reponse() {
-        let (url, count) = serve(|_| ("200 OK".into(), b"<ServiceException>couche inconnue</ServiceException>".to_vec()));
+        let (url, count) =
+            serve(|_| ("200 OK".into(), b"<ServiceException>couche inconnue</ServiceException>".to_vec()));
         for kind in [Kind::Json, Kind::Image, Kind::Raw(12)] {
             assert!(download(&url, kind).unwrap_err().to_string().contains("couche inconnue"));
         }

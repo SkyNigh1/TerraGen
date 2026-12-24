@@ -793,7 +793,7 @@ pub fn build_mesh(reg: &Registry, source: &Source, sel: Selection, opts: &Export
     if prog.cancel.load(Ordering::Relaxed) {
         anyhow::bail!("{}", crate::i18n::t("Export cancelled"));
     }
-    let mut quads = Vec::new();
+    let mut quads = Vec::with_capacity(parts.iter().map(|p| p.quads.len()).sum());
     let mut cells: HashMap<PlaneKey, Vec<(i32, i32)>> = HashMap::new();
     let mut unknown: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for p in parts {

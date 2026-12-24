@@ -13,6 +13,7 @@ use crate::photo::{self, Album, Early, Side, Stats};
 use crate::plants::Land;
 use crate::progress::{self, PHOTOS, Report, Waiting};
 use crate::projection::{from_geo, to_geo};
+use crate::seabed;
 use crate::trees::{self, Decor};
 use crate::wild::Face;
 use std::collections::VecDeque;
@@ -541,7 +542,7 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 retaining: paint.wall.get(i).copied().unwrap_or(false),
                 face: paint.faces.get(i).copied().flatten(),
                 rail: paint.rail.get(i).copied().unwrap_or(false) && free,
-                slab: paint.slab.get(i).copied().flatten().filter(|_| free),
+                slab: paint.slab.get(i).copied().flatten().filter(|_| wall.is_none()),
                 wall,
             })
         })
@@ -682,7 +683,10 @@ pub fn build(zone: &[[f64; 2]], y_offset: i32, catalog: Option<&Catalog>, report
                 leaves: &catalog.leaves,
                 scale: paint.scale,
             };
-            land.grow(&busy)
+            let mut plants = land.grow(&busy);
+            let sea = |i: usize| columns[i].as_ref().filter(|c| c.wall.is_none()).map(|c| c.ground);
+            seabed::plant(&mut plants, &paint.weeds, &sea);
+            plants
         }
         None => Decor::default(),
     };

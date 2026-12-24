@@ -56,7 +56,7 @@ You need an internet connection, and the block textures of Minecraft Java. Terra
 | **Ground** | colours measured on the aerial photo, cleaned of shadows, cars and trees |
 | **Streets** | kerbs and crossings drawn with stairs sunk into the ground; lane lines recognised on the aerial photo, then redrawn straight, solid or dashed |
 | **Shops** | shopfronts where OpenStreetMap or the street photos show one |
-| **Water** | real depth, banks and level |
+| **Water** | real depth, banks and level; the sea floor follows SHOM surveys, with sand, rocks and seagrass where they really are; mud in rivers and ponds |
 | **Bridges** | deck, piers, arches, lattice, towers, cables and parapets measured in the LiDAR HD point cloud |
 | **Trees** | found one by one in the LiDAR, then replaced by a model of the same type and size |
 | **Wild plants** | grass, ferns and bushes laid out in patches, denser under forests and in scrub |
@@ -114,7 +114,7 @@ On Linux, the packages needed are listed in [`build.yml`](.github/workflows/buil
 
 ## Credits
 
-- **IGN**: LiDAR HD, BD TOPO, aerial photos, CoSIA. **DGFiP**: land registry.
+- **IGN**: LiDAR HD, BD TOPO, aerial photos, CoSIA. **DGFiP**: land registry. **SHOM**: Litto3D sea floor, seabed types.
 - **OpenStreetMap** contributors, **Panoramax** contributors, **Ville de Paris**.
 - Projection ported from [Terra++](https://github.com/BuildTheEarth/terraplusplus).
 - Block models and preview from [MC Exporter](https://github.com/SkyNigh1/mc-exporter).

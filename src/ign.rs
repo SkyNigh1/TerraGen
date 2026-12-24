@@ -220,10 +220,7 @@ fn mosaic(
     let load = |p: &Part| -> Result<Vec<u8>> {
         let (left, top) = (x0 + p.x as f64 * px, y1 - p.y as f64 * px);
         let (right, bottom) = (left + p.w as f64 * px, top - p.h as f64 * px);
-        let url = format!(
-            "{request}&BBOX={left},{bottom},{right},{top}&WIDTH={}&HEIGHT={}&FORMAT={format}",
-            p.w, p.h
-        );
+        let url = format!("{request}&BBOX={left},{bottom},{right},{top}&WIDTH={}&HEIGHT={}&FORMAT={format}", p.w, p.h);
         let raw = decode(net::fetch(&url, kind(p.w * p.h))?)?;
         if raw.len() != p.w * p.h * bytes {
             return Err("image IGN incomplète".into());
@@ -318,25 +315,39 @@ pub struct Picture {
 
 /// Couche image de l'IGN dans l'emprise, à `size` mètres par pixel.
 pub fn picture(layer: &str, b: Bounds, size: f64) -> Result<Picture> {
+    // La photo est quinze fois plus légère en JPEG ; une carte à légende doit garder ses couleurs exactes.
+    let format = if layer.starts_with("ORTHOIMAGERY") { "image/jpeg" } else { "image/png" };
+    image_of("https://data.geopf.fr/wms-r/wms", layer, format, b, size)
+}
+
+/// Relief sous-marin du SHOM, en couleurs. Blanc là où il ne sait rien.
+pub fn seabed(layer: &str, b: Bounds) -> Result<Picture> {
+    image_of("https://services.data.shom.fr/INSPIRE/wms/r", layer, "image/png", b, 0.8)
+}
+
+fn image_of(server: &str, layer: &str, format: &str, b: Bounds, size: f64) -> Result<Picture> {
     let [x0, y0] = mercator(b.lon0, b.lat0);
     let [x1, y1] = mercator(b.lon1, b.lat1);
     let px = size / ((b.lat0 + b.lat1) / 2.).to_radians().cos();
     let (width, height) = (((x1 - x0) / px).ceil(), ((y1 - y0) / px).ceil());
     let (width, height) = (width as usize, height as usize);
-    // La photo est quinze fois plus légère en JPEG ; une carte à légende doit garder ses couleurs exactes.
-    let format = if layer.starts_with("ORTHOIMAGERY") { "image/jpeg" } else { "image/png" };
     let raw = mosaic(
-        &format!(
-            "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=\
-             &CRS=EPSG:3857"
-        ),
+        &format!("{server}?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS={layer}&STYLES=&CRS=EPSG:3857"),
         format,
         [x0, y1],
         px,
         [width, height],
         |_| Kind::Image,
         3,
-        &|data| Ok(trace::time("décodage PNG", || image::load_from_memory(&data))?.to_rgb8().into_raw()),
+        &|data| {
+            let decoded = trace::time("décodage PNG", || image::load_from_memory(&data))?;
+            if !server.contains("shom") {
+                return Ok(decoded.into_rgb8().into_raw());
+            }
+            // Au SHOM, transparent veut dire inconnu, comme le blanc.
+            let solid = |p: &image::Rgba<u8>| if p[3] < 200 { [255; 3] } else { [p[0], p[1], p[2]] };
+            Ok(decoded.to_rgba8().pixels().flat_map(solid).collect())
+        },
     )?;
     let image = image::RgbImage::from_raw(width as u32, height as u32, raw).ok_or("image IGN incomplète")?;
     Ok(Picture { x0, y1, px, image })
@@ -412,8 +423,13 @@ impl Raster {
 /// coupée en quatre plutôt que feuilletée, pour n'en perdre aucun.
 fn features(layer: &str, b: Bounds, depth: usize) -> Result<Vec<Value>> {
     const PAGE: usize = 5000;
+    let server = if layer.starts_with("NDF_") {
+        "https://services.data.shom.fr/INSPIRE/wfs"
+    } else {
+        "https://data.geopf.fr/wfs/ows"
+    };
     let url = format!(
-        "https://data.geopf.fr/wfs/ows?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
+        "{server}?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature\
          &OUTPUTFORMAT=application/json&SRSNAME=EPSG:4326&COUNT={PAGE}&TYPENAMES={layer}\
          &BBOX={},{},{},{},urn:ogc:def:crs:EPSG::4326",
         b.lat0, b.lon0, b.lat1, b.lon1
